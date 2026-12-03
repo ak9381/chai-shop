@@ -1,0 +1,14 @@
+.git
+.github
+node_modules
+dist
+release
+.shipgate-base
+vendor-src
+test
+tools
+ops
+*.md
+*.log
+.env
+version.json

@@ -1,9 +1,10 @@
 'use strict';
 
 // Packs the release artefact by hand: a .tgz whose top folder is package/, holding package.json,
-// package-lock.json (npm pack leaves the lockfile out, and Ship Gate reads it), the app source and
-// any local file: tarball the lockfile points at. Byte-for-byte repeatable on one OS: sorted
-// names, fixed mtime, owner 0, gzip header without a time. Prints the path and sha256.
+// package-lock.json (npm pack leaves the lockfile out, and Ship Gate reads it), the app source,
+// the Dockerfile (CI builds the image from these unpacked bytes) and any local file: tarball the
+// lockfile points at. Byte-for-byte repeatable on one OS: sorted names, fixed mtime, owner 0,
+// gzip header without a time. Prints the path and sha256.
 //
 //   node tools/pack-artefact.js [out.tgz]      (default: release/chai-shop.tgz)
 const fs = require('node:fs');
@@ -13,7 +14,7 @@ const crypto = require('node:crypto');
 
 const ROOT = path.join(__dirname, '..');
 const OUT = path.resolve(process.argv[2] || path.join(ROOT, 'release', 'chai-shop.tgz'));
-const INCLUDE = ['package.json', 'package-lock.json', 'src', 'public', 'config', 'scripts'];
+const INCLUDE = ['package.json', 'package-lock.json', 'Dockerfile', 'src', 'public', 'config', 'scripts'];
 const MAX_BYTES = 5 * 1024 * 1024; // Ship Gate's cap for a tarball artefact; above it, bind by digest.
 
 function walk(rel, out) {

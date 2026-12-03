@@ -31,6 +31,12 @@ test('checkout refuses a broken cart', async () => {
   assert.equal((await call('POST', '/api/checkout', { lines: [] })).status, 400);
 });
 
+test('/version answers even without a gated build', async () => {
+  const res = await call('GET', '/version');
+  assert.equal(res.status, 200);
+  assert.equal(typeof res.json().digest, 'string');
+});
+
 test('unknown paths are 404', async () => {
   assert.equal((await call('GET', '/../etc/passwd')).status, 404);
   assert.equal((await call('GET', '/nope')).status, 404);

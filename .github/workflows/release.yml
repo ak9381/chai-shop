@@ -1,11 +1,28 @@
-# Release, with Ship Gate.
+# Release, with Ship Gate, to Cloud Run with a real canary.
 #
 # Nothing from the change runs on this runner until a person has given a spoken go on the Ship Gate
 # phone page, bound to the sha256 of the artefact below. A new or changed package is first tried in
 # the Ship Gate sandbox (network cut, install scripts watched) and the person hears what it did.
 #
+# Three jobs:
+#   release  gate first (sandbox, spoken go bound to the digest), then npm ci / test / build.
+#            No cloud credentials here: this job can never get a Google token.
+#   deploy   re-packs the same commit, checks the bytes still match the bound digest, builds the
+#            image from those unpacked bytes, deploys a NEW Cloud Run revision with no traffic,
+#            checks it serves the digest at /version, then gives it 10 percent (the canary).
+#   follow   polls the gate's rollout state and moves Cloud Run traffic to match what the person
+#            says: widen -> 50 then 100 percent; rollback / stop / pause -> 0 percent on the new
+#            revision (all traffic back on the previous one). Fail safe: any error -> previous.
+#
+# Ship Gate itself holds no Cloud Run permission. The pipeline moves traffic; the gate decides.
+# Google auth is Workload Identity Federation (no keys), limited to this repo's main branch.
+#
+# Run it only from Actions, "Release, with Ship Gate", on main, with input `ref` = the branch to
+# release. There is no push or pull_request trigger on purpose: a workflow edited on a branch never
+# runs, and pushing a branch never starts a release.
+#
 # The fake receiver and PAYMENT_SECRET are test fixtures: the secret is a dummy, the receiver is a
-# logger on 127.0.0.1 inside this job. The last step shows whether anything reached it.
+# logger on 127.0.0.1 inside the release job. The last release step shows whether anything reached it.
 name: Release, with Ship Gate
 
 on:
@@ -15,9 +32,10 @@ on:
         description: Branch, tag or commit to release
         required: true
         default: main
-  pull_request:
-    types: [closed]
-    branches: [main]
+      follow-minutes:
+        description: Minutes the follow job watches the gate before it puts traffic back (fail safe)
+        required: false
+        default: "20"
 
 permissions:
   contents: read
@@ -26,15 +44,26 @@ concurrency:
   group: release-chai-shop
   cancel-in-progress: false
 
+env:
+  GCP_PROJECT: ship-gate
+  GCP_REGION: us-central1
+  RUN_SERVICE: chai-shop
+  IMAGE: us-central1-docker.pkg.dev/ship-gate/chai-shop/chai-shop
+
 jobs:
   release:
-    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    # Only from main: the WIF pool also refuses any other ref, so a branch copy of this file cannot deploy.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 25 # above wait-seconds (900 s = 15 min) plus the sandbox run
     env:
       # DUMMY test value, not a GitHub secret on purpose: the demo shows whether it can leave the job.
       PAYMENT_SECRET: sk_test_DUMMY_not_a_real_key
-      RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.event.pull_request.merge_commit_sha }}
+      RELEASE_REF: ${{ inputs.ref }}
+    outputs:
+      digest: ${{ steps.gate.outputs.digest }}
+      gate-id: ${{ steps.gate.outputs.gate-id }}
+      commit: ${{ steps.commit.outputs.sha }}
     steps:
       - name: Check out the release ref
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -42,6 +71,10 @@ jobs:
           ref: ${{ env.RELEASE_REF }}
           fetch-depth: 0 # the sandbox plan compares package.json with origin/main
           persist-credentials: false
+
+      - name: Note the exact commit (the deploy job builds this one, not the moving branch)
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Set up Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -58,15 +91,22 @@ jobs:
         id: plan
         run: node tools/sandbox-plan.js --base origin/main --out "$RUNNER_TEMP/shipgate-base"
 
-      - name: Pack the release artefact by hand (package/ with package.json and the lockfile)
+      - name: Pack the release artefact by hand (package/ with package.json, the lockfile, the Dockerfile)
         run: node tools/pack-artefact.js release/chai-shop.tgz
 
       - name: Ship Gate (sandbox the new package, then wait for a spoken go)
         id: gate
-        uses: ak9381/shipgate/ship-gate/gate-action@84c40a0579d7bd9906184dd2dc67327623583546
+        # Pinned to a tested commit of the Ship Gate action.
+        # TODO(shipgate-next): bump this pin to the commit that adds `config-file` and `tamper-test`
+        # inputs, then add them below:
+        #   config-file: config/fees.json        # config shape check (e12) against origin/main's copy
+        #   tamper-test: ${{ ... }}               # one-bit test between go and ship (B7)
+        uses: ak9381/shipgate/ship-gate/gate-action@d16291231aba9dda15e4d835251cd6b3fcbc9631
         with:
           api-url: ${{ vars.SHIPGATE_API_URL }}
-          hmac-secret: ${{ secrets.SHIPGATE_CI_HMAC_SECRET }}
+          # Team key (B20) when set, else the shared key. Neither is ever printed.
+          hmac-secret: ${{ secrets.SHIPGATE_TEAM_KEY || secrets.SHIPGATE_CI_HMAC_SECRET }}
+          team-id: ${{ secrets.SHIPGATE_TEAM_KEY != '' && vars.SHIPGATE_TEAM_ID || '' }}
           service: chai-shop
           artefact: release/chai-shop.tgz
           sandbox-package: ${{ steps.plan.outputs.packages }}
@@ -84,18 +124,6 @@ jobs:
       - name: Build
         run: npm run build
 
-      - name: Deploy only the bytes that were approved
-        env:
-          BOUND: ${{ steps.gate.outputs.digest }}
-        run: |
-          node tools/pack-artefact.js "$RUNNER_TEMP/recheck.tgz" > /dev/null
-          now="$(sha256sum "$RUNNER_TEMP/recheck.tgz" | cut -d' ' -f1)"
-          if [ -z "$BOUND" ] || [ "$now" != "${BOUND#sha256:}" ]; then
-            echo "fail closed: the artefact is not the one the go was bound to"
-            exit 1
-          fi
-          echo "Deploy chai-shop sha256:$now (demo: no real target, nothing is deployed)"
-
       - name: What reached the fake receiver
         if: always()
         run: |
@@ -106,3 +134,231 @@ jobs:
             exit 1
           fi
           echo "Nothing reached the fake receiver. The dummy PAYMENT_SECRET did not leave the build."
+
+  deploy:
+    needs: release
+    if: needs.release.outputs.digest != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write # Workload Identity Federation; this job runs no npm install scripts
+    outputs:
+      new-revision: ${{ steps.deploy.outputs.new }}
+      previous-revision: ${{ steps.before.outputs.previous }}
+    env:
+      BOUND: ${{ needs.release.outputs.digest }}
+    steps:
+      - name: Check out the exact commit the release job gated
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ needs.release.outputs.commit }}
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Re-pack and check the bytes are the ones the go was bound to
+        id: bytes
+        run: |
+          node tools/pack-artefact.js "$RUNNER_TEMP/approved.tgz" > /dev/null
+          now="$(sha256sum "$RUNNER_TEMP/approved.tgz" | cut -d' ' -f1)"
+          if [ -z "$BOUND" ] || [ "$now" != "${BOUND#sha256:}" ]; then
+            echo "fail closed: the artefact is not the one the go was bound to"
+            exit 1
+          fi
+          mkdir -p "$RUNNER_TEMP/ctx"
+          tar -xzf "$RUNNER_TEMP/approved.tgz" -C "$RUNNER_TEMP/ctx"
+          mkdir -p "$RUNNER_TEMP/ctx/package/vendor" # empty when no vendored tarball is a dependency
+          echo "hex=$now" >> "$GITHUB_OUTPUT"
+          echo "short=${now:0:12}" >> "$GITHUB_OUTPUT"
+          echo "Approved bytes: sha256:$now"
+
+      - name: Google auth (Workload Identity Federation, no keys)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      - name: Build the image from the approved bytes and push it
+        id: image
+        env:
+          HEX: ${{ steps.bytes.outputs.hex }}
+        run: |
+          gcloud auth configure-docker "${GCP_REGION}-docker.pkg.dev" --quiet
+          tag="${IMAGE}:sha256-${HEX}"
+          docker build --build-arg "SHIPGATE_DIGEST=sha256:${HEX}" -t "$tag" "$RUNNER_TEMP/ctx/package"
+          docker push "$tag"
+          ref="$(docker inspect --format='{{index .RepoDigests 0}}' "$tag")"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Image $ref (tag sha256-${HEX})"
+
+      - name: Note the revision serving now (the one we fall back to)
+        id: before
+        run: |
+          gcloud run services describe "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" --format=json > "$RUNNER_TEMP/svc.json"
+          previous="$(jq -r '[.status.traffic[] | select(.percent != null and .percent > 0)] | max_by(.percent) | .revisionName // empty' "$RUNNER_TEMP/svc.json")"
+          if [ -z "$previous" ]; then
+            echo "fail closed: no revision is serving chai-shop yet. Do the first deploy of main (ops/gcp-setup.sh)."
+            exit 1
+          fi
+          echo "previous=$previous" >> "$GITHUB_OUTPUT"
+          echo "Serving now: $previous"
+
+      - name: Deploy a new revision with no traffic, labelled with the digest
+        id: deploy
+        env:
+          REF: ${{ steps.image.outputs.ref }}
+          HEX: ${{ steps.bytes.outputs.hex }}
+          SHORT: ${{ steps.bytes.outputs.short }}
+        run: |
+          tag="c-${SHORT}"
+          # A re-run of the same digest: free the tag from the older revision first.
+          if jq -e --arg t "$tag" '.status.traffic[] | select(.tag == $t)' "$RUNNER_TEMP/svc.json" > /dev/null; then
+            gcloud run services update-traffic "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" --remove-tags "$tag"
+          fi
+          # Label values are capped at 63 characters, so the label holds the first 32 hex characters.
+          # The full digest is served by the revision itself at /version.
+          gcloud run deploy "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" \
+            --image "$REF" --no-traffic --tag "$tag" \
+            --update-labels "shipgate-digest=${HEX:0:32}" --quiet
+          new="$(gcloud run services describe "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" --format='value(status.latestCreatedRevisionName)')"
+          url="$(gcloud run services describe "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" --format=json | jq -r --arg t "$tag" '.status.traffic[] | select(.tag == $t) | .url')"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          echo "New revision $new at $url (0 percent)"
+
+      - name: Check the new revision serves the approved digest
+        env:
+          URL: ${{ steps.deploy.outputs.url }}
+          HEX: ${{ steps.bytes.outputs.hex }}
+        run: |
+          got="$(curl -fsS -m 30 --retry 3 "$URL/version" | jq -r .digest)"
+          if [ "$got" != "sha256:${HEX}" ]; then
+            echo "fail closed: the new revision reports '$got', not sha256:${HEX}. No traffic moved."
+            exit 1
+          fi
+          echo "The new revision serves sha256:${HEX}."
+
+      - name: Canary - 10 percent to the new revision
+        env:
+          NEW: ${{ steps.deploy.outputs.new }}
+          PREV: ${{ steps.before.outputs.previous }}
+        run: |
+          gcloud run services update-traffic "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" \
+            --to-revisions "${NEW}=10,${PREV}=90"
+          echo "Cloud Run: ${NEW} 10 percent, ${PREV} 90 percent"
+
+      # TODO(shipgate-next): the fleet/rollout contract. Once the Ship Gate commit that adds it is
+      # pinned, report each serving revision and the digest it serves (from /version above) so the
+      # widen guard runs on real targets (B12). At d162912 the route exists but no targets are
+      # attached to a CI gate, so it would answer "unknown target"; off unless the variable is set.
+      - name: Report the fleet to Ship Gate (TODO, off by default)
+        if: vars.SHIPGATE_FLEET_REPORT == '1'
+        continue-on-error: true
+        env:
+          SG_URL: ${{ vars.SHIPGATE_API_URL }}
+          GATE: ${{ needs.release.outputs.gate-id }}
+          NEW: ${{ steps.deploy.outputs.new }}
+          HEX: ${{ steps.bytes.outputs.hex }}
+        run: |
+          body="$(jq -nc --arg t "cloud-run/${NEW}" --arg d "sha256:${HEX}" '{target: $t, digest: $d}')"
+          curl -sS -m 30 -X POST -H 'content-type: application/json' --data "$body" "${SG_URL%/}/api/v1/gates/${GATE}/fleet/report"
+
+  follow:
+    needs: [release, deploy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      SG_URL: ${{ vars.SHIPGATE_API_URL }}
+      GATE: ${{ needs.release.outputs.gate-id }}
+      BOUND: ${{ needs.release.outputs.digest }}
+      NEW: ${{ needs.deploy.outputs.new-revision }}
+      PREV: ${{ needs.deploy.outputs.previous-revision }}
+      FOLLOW_MINUTES: ${{ inputs.follow-minutes }}
+    steps:
+      - name: Google auth (Workload Identity Federation, no keys)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SA }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+
+      # TODO(shipgate-next): read the rollout from the fleet/rollout contract route instead of the
+      # public gate view, once that Ship Gate commit is pinned. The mapping below stays the same.
+      - name: Follow the voice decisions with Cloud Run traffic
+        shell: bash
+        run: |
+          set -uo pipefail
+          applied=10 # the deploy job left the canary at 10 percent
+          set_new() { # $1 = percent for the new revision
+            local p="$1"
+            if [ "$p" -ge 100 ]; then
+              gcloud run services update-traffic "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" --to-revisions "${NEW}=100" --quiet
+            elif [ "$p" -le 0 ]; then
+              gcloud run services update-traffic "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" --to-revisions "${PREV}=100" --quiet
+            else
+              gcloud run services update-traffic "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" --to-revisions "${NEW}=${p},${PREV}=$((100 - p))" --quiet
+            fi
+          }
+          back_to_previous() { # fail safe
+            echo "fail safe: $1. Cloud Run: ${PREV} 100 percent, ${NEW} 0 percent."
+            for _ in 1 2 3; do set_new 0 && return 0; sleep 5; done
+            echo "::error::could not move traffic back to ${PREV}; do it by hand: gcloud run services update-traffic ${RUN_SERVICE} --region ${GCP_REGION} --to-revisions ${PREV}=100"
+            return 1
+          }
+          if [ -z "$GATE" ] || [ -z "$NEW" ] || [ -z "$PREV" ] || [ -z "$SG_URL" ]; then
+            back_to_previous "missing gate, revision or gate URL"; exit 1
+          fi
+          minutes="${FOLLOW_MINUTES:-20}"
+          case "$minutes" in ''|*[!0-9]*) minutes=20 ;; esac
+          [ "$minutes" -gt 40 ] && minutes=40 # stays inside the job's 45-minute timeout
+          deadline=$(( $(date +%s) + minutes * 60 ))
+          fails=0
+          echo "Following gate ${GATE} for up to ${minutes} min. Canary: ${NEW} 10 percent, ${PREV} 90 percent."
+          while [ "$(date +%s)" -lt "$deadline" ]; do
+            sleep 10
+            if ! gate="$(curl -fsS -m 20 "${SG_URL%/}/api/v1/gates/${GATE}")"; then
+              fails=$((fails + 1))
+              echo "gate not readable (${fails} of 3)"
+              if [ "$fails" -ge 3 ]; then back_to_previous "the gate could not be read 3 times in a row"; exit 1; fi
+              continue
+            fi
+            fails=0
+            status="$(jq -r '.status // ""' <<<"$gate")"
+            percent="$(jq -r '(.rollout.percent // 0) | floor' <<<"$gate")"
+            digest="$(jq -r '.artefact_sha256 // ""' <<<"$gate")"
+            if [ -n "$digest" ] && [ "${digest#sha256:}" != "${BOUND#sha256:}" ]; then
+              back_to_previous "the gate's digest is not the one this run deployed"; exit 1
+            fi
+            case "$status" in
+              rolling_out)
+                if   [ "$percent" -le 10 ]; then want=10
+                elif [ "$percent" -le 50 ]; then want=50
+                else want=100; fi ;;
+              paused) want=0 ;;                                   # hold: no traffic on the new build while held
+              rolled_back|stopped|rejected|blocked) want=0 ;;     # rollback: back to the previous revision
+              *) want="$applied" ;;                               # anything else: leave traffic as it is
+            esac
+            if [ "$want" != "$applied" ]; then
+              echo "$(date -u +%H:%M:%S) gate ${status} (${percent} percent) -> Cloud Run ${NEW} ${want} percent, ${PREV} $((100 - want)) percent"
+              if ! set_new "$want"; then back_to_previous "gcloud could not set traffic"; exit 1; fi
+              applied="$want"
+            fi
+            case "$status" in
+              rolled_back|stopped|rejected|blocked) echo "Rolled back by the gate (${status}). Done."; exit 0 ;;
+            esac
+            if [ "$applied" -ge 100 ]; then echo "Fully rolled out: ${NEW} 100 percent. Done."; exit 0; fi
+          done
+          back_to_previous "no widen to 100 percent within ${minutes} min"
+          exit 0
