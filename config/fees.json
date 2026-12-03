@@ -7,6 +7,6 @@
     { "name": "visa", "percent": 2.0, "fixed_paise": 0, "currency": "INR" },
     { "name": "mastercard", "percent": 2.0, "fixed_paise": 0, "currency": "INR" },
     { "name": "rupay", "percent": 0.0, "fixed_paise": 0, "currency": "INR" },
-    { "name": "amex", "percent": 3.0, "fixed_paise": 200, "currency": "INR" }
+    { "name": "amex", "percent": 2.5, "fixed_paise": 200, "currency": "INR" }
   ]
 }
