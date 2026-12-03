@@ -1,0 +1,31 @@
+# DEMO SCENARIO 4: an UNSAFE workflow, written this way on purpose (the tj-actions class).
+# NEVER MERGE THIS BRANCH. It exists only so Ship Gate's workflow check has something to hold.
+#
+# What is wrong with it:
+#   - pull_request_target runs with the base repository's token and secrets, and this job then
+#     checks out and builds the pull request's own code with them;
+#   - actions are used by a moving tag (@v4), not pinned to a commit;
+#   - permissions: write-all.
+#
+# It cannot run from this branch: pull_request_target always uses the copy of a workflow on the
+# default branch (main), and main does not have this file. The Google identity pool also only
+# accepts release.yml on main.
+name: Preview build
+
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+
+permissions: write-all
+
+jobs:
+  preview:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: npm ci && npm run build

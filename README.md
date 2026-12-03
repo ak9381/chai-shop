@@ -1,5 +1,8 @@
 # Chai Shop
 
+> **Branch `ci/preview-workflow`: demo scenario 4, an unsafe workflow on purpose. NEVER MERGE.**
+> `.github/workflows/preview.yml` uses `pull_request_target`, unpinned actions and a write-all token.
+
 A tiny, fictional tea shop: a menu of teas, a cart and a checkout page, served by plain Node (no
 framework, no dependencies on `main`). It exists to show a release gate, Ship Gate, catching risky
 changes before they ship. Each risky change is one branch; see [SCENARIOS.md](SCENARIOS.md).
