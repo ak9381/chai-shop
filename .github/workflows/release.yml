@@ -5,14 +5,21 @@
 # the Ship Gate sandbox (network cut, install scripts watched) and the person hears what it did.
 #
 # Three jobs:
-#   release  gate first (sandbox, spoken go bound to the digest), then npm ci / test / build.
-#            No cloud credentials here: this job can never get a Google token.
+#   release  gate first (sandbox, config shape check, spoken go bound to the digest), then
+#            npm ci / test / build. No cloud credentials here: this job can never get a Google token.
 #   deploy   re-packs the same commit, checks the bytes still match the bound digest, builds the
 #            image from those unpacked bytes, deploys a NEW Cloud Run revision with no traffic,
-#            checks it serves the digest at /version, then gives it 10 percent (the canary).
-#   follow   polls the gate's rollout state and moves Cloud Run traffic to match what the person
-#            says: widen -> 50 then 100 percent; rollback / stop / pause -> 0 percent on the new
-#            revision (all traffic back on the previous one). Fail safe: any error -> previous.
+#            checks it serves the digest at /version, gives it 10 percent (the canary), then sends
+#            Ship Gate a signed fleet report: the new revision, the digest it serves, its percent.
+#   follow   polls GET /api/v1/gates/{id}/rollout and moves Cloud Run traffic to match what the
+#            person says: serve -> the gate's percent (10, 50, 90, 100); freeze -> keep; roll_back
+#            -> all traffic on the previous revision. After each change it sends a fresh fleet
+#            report, so the widen guard sees what Cloud Run really serves. Fail safe: an unknown
+#            action, a different digest or repeated errors -> all traffic on the previous revision.
+#
+# The deploy and follow jobs can get a Google token, so they never run the released branch's code:
+# deploy re-packs the gated commit with main's copy of tools/pack-artefact.js (a branch that changes
+# the packer gets different bytes, and the digest check fails closed), and follow checks out nothing.
 #
 # Ship Gate itself holds no Cloud Run permission. The pipeline moves traffic; the gate decides.
 # Google auth is Workload Identity Federation (no keys), limited to this repo's main branch.
@@ -36,6 +43,11 @@ on:
         description: Minutes the follow job watches the gate before it puts traffic back (fail safe)
         required: false
         default: "20"
+      tamper_test:
+        description: "TEST: change one bit of the artefact after the go to show the 409"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -69,7 +81,7 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ env.RELEASE_REF }}
-          fetch-depth: 0 # the sandbox plan compares package.json with origin/main
+          fetch-depth: 0 # the sandbox plan and the config check compare with origin/main
           persist-credentials: false
 
       - name: Note the exact commit (the deploy job builds this one, not the moving branch)
@@ -94,14 +106,10 @@ jobs:
       - name: Pack the release artefact by hand (package/ with package.json, the lockfile, the Dockerfile)
         run: node tools/pack-artefact.js release/chai-shop.tgz
 
-      - name: Ship Gate (sandbox the new package, then wait for a spoken go)
+      - name: Ship Gate (sandbox the new package, check the config, then wait for a spoken go)
         id: gate
-        # Pinned to a tested commit of the Ship Gate action.
-        # TODO(shipgate-next): bump this pin to the commit that adds `config-file` and `tamper-test`
-        # inputs, then add them below:
-        #   config-file: config/fees.json        # config shape check (e12) against origin/main's copy
-        #   tamper-test: ${{ ... }}               # one-bit test between go and ship (B7)
-        uses: ak9381/shipgate/ship-gate/gate-action@d16291231aba9dda15e4d835251cd6b3fcbc9631
+        # Pinned to a tested commit of the Ship Gate action (config files, tamper test, fleet contract).
+        uses: ak9381/shipgate/ship-gate/gate-action@198adb94eb1ec124f30e6fcf86caa3edc37828b7
         with:
           api-url: ${{ vars.SHIPGATE_API_URL }}
           # Team key (B20) when set, else the shared key. Neither is ever printed.
@@ -112,6 +120,15 @@ jobs:
           sandbox-package: ${{ steps.plan.outputs.packages }}
           sandbox-project-dir: ${{ steps.plan.outputs.project_dir }}
           wait-seconds: "900"
+          commit-sha: ${{ steps.commit.outputs.sha }}
+          release-ref: ${{ inputs.ref }}
+          # Sent with its last good version from origin/main (fetch-depth 0 above) and shape-checked
+          # (e12): a fee typed "2%" where it was 2.0 holds. An unchanged file passes the check.
+          config-files: config/fees.json
+          base-ref: origin/main
+          # TEST only, off by default: flips one bit of release/chai-shop.tgz after the go and before
+          # the ship call. The gate answers 409, the step fails closed, nothing deploys.
+          tamper-test-flip-bit: ${{ inputs.tamper_test && 'true' || 'false' }}
 
       # Only reached after a go bound to this artefact's digest. Before this point no package code
       # from the change has run here (the sandbox ran it with the network cut and an empty env).
@@ -145,7 +162,9 @@ jobs:
       id-token: write # Workload Identity Federation; this job runs no npm install scripts
     outputs:
       new-revision: ${{ steps.deploy.outputs.new }}
+      new-url: ${{ steps.deploy.outputs.url }}
       previous-revision: ${{ steps.before.outputs.previous }}
+      served: ${{ steps.served.outputs.digest }}
     env:
       BOUND: ${{ needs.release.outputs.digest }}
     steps:
@@ -153,6 +172,17 @@ jobs:
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           ref: ${{ needs.release.outputs.commit }}
+          path: app
+          persist-credentials: false
+
+      # This job can get a Google token, so the packer comes from main (this workflow's commit), not
+      # from the released branch. A branch that changes the packer gets other bytes and fails below.
+      - name: Check out main's packer
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ github.sha }}
+          path: pipeline
+          sparse-checkout: tools
           persist-credentials: false
 
       - name: Set up Node
@@ -163,7 +193,8 @@ jobs:
       - name: Re-pack and check the bytes are the ones the go was bound to
         id: bytes
         run: |
-          node tools/pack-artefact.js "$RUNNER_TEMP/approved.tgz" > /dev/null
+          cp pipeline/tools/pack-artefact.js app/tools/pack-artefact.js
+          node app/tools/pack-artefact.js "$RUNNER_TEMP/approved.tgz" > /dev/null
           now="$(sha256sum "$RUNNER_TEMP/approved.tgz" | cut -d' ' -f1)"
           if [ -z "$BOUND" ] || [ "$now" != "${BOUND#sha256:}" ]; then
             echo "fail closed: the artefact is not the one the go was bound to"
@@ -233,7 +264,9 @@ jobs:
           echo "url=$url" >> "$GITHUB_OUTPUT"
           echo "New revision $new at $url (0 percent)"
 
+
       - name: Check the new revision serves the approved digest
+        id: served
         env:
           URL: ${{ steps.deploy.outputs.url }}
           HEX: ${{ steps.bytes.outputs.hex }}
@@ -243,6 +276,7 @@ jobs:
             echo "fail closed: the new revision reports '$got', not sha256:${HEX}. No traffic moved."
             exit 1
           fi
+          echo "digest=$got" >> "$GITHUB_OUTPUT"
           echo "The new revision serves sha256:${HEX}."
 
       - name: Canary - 10 percent to the new revision
@@ -254,21 +288,58 @@ jobs:
             --to-revisions "${NEW}=10,${PREV}=90"
           echo "Cloud Run: ${NEW} 10 percent, ${PREV} 90 percent"
 
-      # TODO(shipgate-next): the fleet/rollout contract. Once the Ship Gate commit that adds it is
-      # pinned, report each serving revision and the digest it serves (from /version above) so the
-      # widen guard runs on real targets (B12). At d162912 the route exists but no targets are
-      # attached to a CI gate, so it would answer "unknown target"; off unless the variable is set.
-      - name: Report the fleet to Ship Gate (TODO, off by default)
-        if: vars.SHIPGATE_FLEET_REPORT == '1'
+      # Signed like the CI webhook (docs/CONNECT.md, "Canary on Cloud Run"). The target is the new
+      # revision only: the previous, known-good revision is left out, as the contract says. The digest
+      # is what the revision itself serves at /version, and the percent is read back from Cloud Run.
+      # On by default; set the variable SHIPGATE_FLEET_REPORT to 0 to turn it off. A failed report
+      # does not undo the canary: the gate then has no fleet, and the follow job still decides.
+      - name: Report the fleet to Ship Gate (signed)
+        if: vars.SHIPGATE_FLEET_REPORT != '0'
         continue-on-error: true
         env:
           SG_URL: ${{ vars.SHIPGATE_API_URL }}
+          SG_KEY: ${{ secrets.SHIPGATE_TEAM_KEY || secrets.SHIPGATE_CI_HMAC_SECRET }}
+          SG_TEAM: ${{ secrets.SHIPGATE_TEAM_KEY != '' && vars.SHIPGATE_TEAM_ID || '' }}
           GATE: ${{ needs.release.outputs.gate-id }}
           NEW: ${{ steps.deploy.outputs.new }}
-          HEX: ${{ steps.bytes.outputs.hex }}
+          NEW_URL: ${{ steps.deploy.outputs.url }}
+          SERVED: ${{ steps.served.outputs.digest }}
+        shell: bash
         run: |
-          body="$(jq -nc --arg t "cloud-run/${NEW}" --arg d "sha256:${HEX}" '{target: $t, digest: $d}')"
-          curl -sS -m 30 -X POST -H 'content-type: application/json' --data "$body" "${SG_URL%/}/api/v1/gates/${GATE}/fleet/report"
+          set -uo pipefail
+          live_percent() { # traffic percent Cloud Run gives the new revision now
+            gcloud run services describe "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" --format=json \
+              | jq -r --arg r "$NEW" '[.status.traffic[]? | select(.revisionName == $r) | (.percent // 0)] | add // 0 | floor'
+          }
+          report_fleet() { # signed snapshot: the new revision, the digest it serves, its traffic percent
+            local percent served body sig resp code
+            if [ -z "${SG_KEY:-}" ] || [ -z "${SG_URL:-}" ] || [ -z "${GATE:-}" ]; then
+              echo "::warning::fleet report skipped: no gate URL, gate id or signing key"; return 1
+            fi
+            percent="$(live_percent)" || { echo "::warning::fleet report skipped: could not read Cloud Run traffic"; return 1; }
+            case "$percent" in ''|*[!0-9]*) echo "::warning::fleet report skipped: traffic '$percent' is not a number"; return 1 ;; esac
+            served="$(curl -fsS -m 15 "${NEW_URL}/version" 2>/dev/null | jq -r '.digest // empty' 2>/dev/null || true)"
+            if [ -z "$served" ]; then
+              served="$SERVED"
+              echo "note: ${NEW}/version not readable now; reporting the digest the deploy job read from it"
+            fi
+            body="$(jq -nc --arg n "$NEW" --arg d "$served" --argjson p "$percent" \
+              '{source: "cloud-run", targets: [{name: $n, digest: $d, percent: $p}]}')"
+            # The key stays in the environment: never on a command line, never printed.
+            sig="$(printf '%s' "$body" | python3 -c 'import hashlib, hmac, os, sys; print("sha256=" + hmac.new(os.environ["SG_KEY"].strip().encode(), sys.stdin.buffer.read(), hashlib.sha256).hexdigest())')"
+            local headers=(-H "content-type: application/json" -H "x-shipgate-signature: ${sig}")
+            if [ -n "${SG_TEAM:-}" ]; then headers+=(-H "x-shipgate-team: ${SG_TEAM}"); fi
+            resp="$(curl -sS -m 30 -o - -w '\n%{http_code}' -X POST "${headers[@]}" --data-binary "$body" \
+              "${SG_URL%/}/api/v1/gates/${GATE}/fleet/report" 2>/dev/null)" || resp=$'\n000'
+            code="${resp##*$'\n'}"
+            resp="${resp%$'\n'*}"
+            if [ "$code" != "200" ]; then
+              echo "::warning::fleet report refused (HTTP ${code}): $(jq -r '.detail // empty' <<<"$resp" 2>/dev/null | head -c 200)"
+              return 1
+            fi
+            echo "fleet report: ${NEW} serves ${served:0:19}... at ${percent} percent -> $(jq -r '[.targets[]? | if .matches then "matches the approved digest" else "NOT the approved digest" end] | join(", ")' <<<"$resp"); widen guard: $(jq -r '.widen_refusal // "clear"' <<<"$resp")"
+          }
+          report_fleet
 
   follow:
     needs: [release, deploy]
@@ -279,9 +350,12 @@ jobs:
       id-token: write
     env:
       SG_URL: ${{ vars.SHIPGATE_API_URL }}
+      FLEET_REPORT: ${{ vars.SHIPGATE_FLEET_REPORT != '0' && '1' || '0' }}
       GATE: ${{ needs.release.outputs.gate-id }}
       BOUND: ${{ needs.release.outputs.digest }}
       NEW: ${{ needs.deploy.outputs.new-revision }}
+      NEW_URL: ${{ needs.deploy.outputs.new-url }}
+      SERVED: ${{ needs.deploy.outputs.served }}
       PREV: ${{ needs.deploy.outputs.previous-revision }}
       FOLLOW_MINUTES: ${{ inputs.follow-minutes }}
     steps:
@@ -294,26 +368,63 @@ jobs:
       - name: Set up gcloud
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
-      # TODO(shipgate-next): read the rollout from the fleet/rollout contract route instead of the
-      # public gate view, once that Ship Gate commit is pinned. The mapping below stays the same.
+      # Polls GET /api/v1/gates/{id}/rollout (docs/CONNECT.md, "Canary on Cloud Run"):
+      #   serve     -> the new revision gets the gate's percent (10, then 50, 90, 100 as the person widens)
+      #   freeze    -> paused: traffic stays as it is
+      #   wait      -> not shipped: the new revision stays at 0 percent
+      #   roll_back -> all traffic on the previous revision, done
+      #   anything else, a different digest, or 3 failed reads in a row -> previous revision (fail safe)
       - name: Follow the voice decisions with Cloud Run traffic
         shell: bash
+        env: # the signing key only in this step, for the fleet reports
+          SG_KEY: ${{ secrets.SHIPGATE_TEAM_KEY || secrets.SHIPGATE_CI_HMAC_SECRET }}
+          SG_TEAM: ${{ secrets.SHIPGATE_TEAM_KEY != '' && vars.SHIPGATE_TEAM_ID || '' }}
         run: |
           set -uo pipefail
-          applied=10 # the deploy job left the canary at 10 percent
-          set_new() { # $1 = percent for the new revision
-            local p="$1"
-            if [ "$p" -ge 100 ]; then
-              gcloud run services update-traffic "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" --to-revisions "${NEW}=100" --quiet
-            elif [ "$p" -le 0 ]; then
-              gcloud run services update-traffic "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" --to-revisions "${PREV}=100" --quiet
-            else
-              gcloud run services update-traffic "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" --to-revisions "${NEW}=${p},${PREV}=$((100 - p))" --quiet
+          POLL_SECONDS="${POLL_SECONDS:-10}"
+          gc() { gcloud run services "$@" "$RUN_SERVICE" --project "$GCP_PROJECT" --region "$GCP_REGION" --quiet; }
+          live_percent() {
+            gc describe --format=json | jq -r --arg r "$NEW" '[.status.traffic[]? | select(.revisionName == $r) | (.percent // 0)] | add // 0 | floor'
+          }
+          report_fleet() { # same signed snapshot as the deploy job; a failure is a warning, never a traffic move
+            local percent served body sig resp code
+            [ "${FLEET_REPORT:-1}" = "0" ] && return 0
+            if [ -z "${SG_KEY:-}" ]; then echo "::warning::fleet report skipped: no signing key"; return 1; fi
+            percent="$(live_percent)" || { echo "::warning::fleet report skipped: could not read Cloud Run traffic"; return 1; }
+            case "$percent" in ''|*[!0-9]*) echo "::warning::fleet report skipped: traffic '$percent' is not a number"; return 1 ;; esac
+            served="$(curl -fsS -m 15 "${NEW_URL}/version" 2>/dev/null | jq -r '.digest // empty' 2>/dev/null || true)"
+            if [ -z "$served" ]; then
+              served="$SERVED"
+              echo "note: ${NEW}/version not readable now; reporting the digest the deploy job read from it"
             fi
+            body="$(jq -nc --arg n "$NEW" --arg d "$served" --argjson p "$percent" \
+              '{source: "cloud-run", targets: [{name: $n, digest: $d, percent: $p}]}')"
+            # The key stays in the environment: never on a command line, never printed.
+            sig="$(printf '%s' "$body" | python3 -c 'import hashlib, hmac, os, sys; print("sha256=" + hmac.new(os.environ["SG_KEY"].strip().encode(), sys.stdin.buffer.read(), hashlib.sha256).hexdigest())')"
+            local headers=(-H "content-type: application/json" -H "x-shipgate-signature: ${sig}")
+            if [ -n "${SG_TEAM:-}" ]; then headers+=(-H "x-shipgate-team: ${SG_TEAM}"); fi
+            resp="$(curl -sS -m 30 -o - -w '\n%{http_code}' -X POST "${headers[@]}" --data-binary "$body" \
+              "${SG_URL%/}/api/v1/gates/${GATE}/fleet/report" 2>/dev/null)" || resp=$'\n000'
+            code="${resp##*$'\n'}"
+            resp="${resp%$'\n'*}"
+            if [ "$code" != "200" ]; then
+              echo "::warning::fleet report refused (HTTP ${code}): $(jq -r '.detail // empty' <<<"$resp" 2>/dev/null | head -c 200)"
+              return 1
+            fi
+            echo "fleet report: ${NEW} at ${percent} percent; widen guard: $(jq -r '.widen_refusal // "clear"' <<<"$resp")"
+          }
+          set_new() { # $1 = percent for the new revision; the previous revision gets the rest
+            local p="$1"
+            if [ "$p" -ge 100 ]; then gc update-traffic --to-revisions "${NEW}=100"
+            elif [ "$p" -le 0 ]; then gc update-traffic --to-revisions "${PREV}=100"
+            else gc update-traffic --to-revisions "${NEW}=${p},${PREV}=$((100 - p))"; fi
           }
           back_to_previous() { # fail safe
             echo "fail safe: $1. Cloud Run: ${PREV} 100 percent, ${NEW} 0 percent."
-            for _ in 1 2 3; do set_new 0 && return 0; sleep 5; done
+            for _ in 1 2 3; do
+              if set_new 0; then report_fleet || true; return 0; fi
+              sleep 5
+            done
             echo "::error::could not move traffic back to ${PREV}; do it by hand: gcloud run services update-traffic ${RUN_SERVICE} --region ${GCP_REGION} --to-revisions ${PREV}=100"
             return 1
           }
@@ -324,41 +435,49 @@ jobs:
           case "$minutes" in ''|*[!0-9]*) minutes=20 ;; esac
           [ "$minutes" -gt 40 ] && minutes=40 # stays inside the job's 45-minute timeout
           deadline=$(( $(date +%s) + minutes * 60 ))
+          applied="$(live_percent)" || applied=""
+          case "$applied" in ''|*[!0-9]*) back_to_previous "could not read Cloud Run traffic"; exit 1 ;; esac
           fails=0
-          echo "Following gate ${GATE} for up to ${minutes} min. Canary: ${NEW} 10 percent, ${PREV} 90 percent."
+          last=""
+          echo "Following gate ${GATE} for up to ${minutes} min. Now: ${NEW} ${applied} percent, ${PREV} $((100 - applied)) percent."
           while [ "$(date +%s)" -lt "$deadline" ]; do
-            sleep 10
-            if ! gate="$(curl -fsS -m 20 "${SG_URL%/}/api/v1/gates/${GATE}")"; then
+            sleep "$POLL_SECONDS"
+            if ! state="$(curl -fsS -m 20 "${SG_URL%/}/api/v1/gates/${GATE}/rollout")" || ! jq -e 'type == "object"' >/dev/null 2>&1 <<<"$state"; then
               fails=$((fails + 1))
-              echo "gate not readable (${fails} of 3)"
-              if [ "$fails" -ge 3 ]; then back_to_previous "the gate could not be read 3 times in a row"; exit 1; fi
+              echo "rollout state not readable (${fails} of 3)"
+              if [ "$fails" -ge 3 ]; then back_to_previous "the rollout state could not be read 3 times in a row"; exit 1; fi
               continue
             fi
             fails=0
-            status="$(jq -r '.status // ""' <<<"$gate")"
-            percent="$(jq -r '(.rollout.percent // 0) | floor' <<<"$gate")"
-            digest="$(jq -r '.artefact_sha256 // ""' <<<"$gate")"
-            if [ -n "$digest" ] && [ "${digest#sha256:}" != "${BOUND#sha256:}" ]; then
-              back_to_previous "the gate's digest is not the one this run deployed"; exit 1
+            action="$(jq -r '.action // ""' <<<"$state")"
+            percent="$(jq -r '(.percent // 0) | floor' <<<"$state")"
+            digest="$(jq -r '.approved_digest // ""' <<<"$state")"
+            refusal="$(jq -r '.widen_refusal // ""' <<<"$state")"
+            now="${action} ${percent} ${refusal}"
+            if [ "$now" != "$last" ]; then
+              echo "$(date -u +%H:%M:%S) gate: action ${action}, ${percent} percent$( [ -n "$refusal" ] && printf '; widen waits: %s' "$refusal")"
+              last="$now"
             fi
-            case "$status" in
-              rolling_out)
-                if   [ "$percent" -le 10 ]; then want=10
-                elif [ "$percent" -le 50 ]; then want=50
-                else want=100; fi ;;
-              paused) want=0 ;;                                   # hold: no traffic on the new build while held
-              rolled_back|stopped|rejected|blocked) want=0 ;;     # rollback: back to the previous revision
-              *) want="$applied" ;;                               # anything else: leave traffic as it is
+            if [ "${digest#sha256:}" != "${BOUND#sha256:}" ]; then
+              back_to_previous "the gate's approved digest is not the one this run deployed"; exit 1
+            fi
+            case "$percent" in ''|*[!0-9]*) back_to_previous "the gate sent a percent that is not a number"; exit 1 ;; esac
+            case "$action" in
+              serve) want="$percent"; [ "$want" -gt 100 ] && want=100 ;;
+              freeze) want="$applied" ;;
+              wait) want=0 ;;
+              roll_back) want=0 ;;
+              *) back_to_previous "the gate sent an action this job does not know ('${action}')"; exit 1 ;;
             esac
             if [ "$want" != "$applied" ]; then
-              echo "$(date -u +%H:%M:%S) gate ${status} (${percent} percent) -> Cloud Run ${NEW} ${want} percent, ${PREV} $((100 - want)) percent"
+              echo "$(date -u +%H:%M:%S) gate ${action} -> Cloud Run: ${NEW} ${want} percent, ${PREV} $((100 - want)) percent"
               if ! set_new "$want"; then back_to_previous "gcloud could not set traffic"; exit 1; fi
               applied="$want"
+              report_fleet || true
             fi
-            case "$status" in
-              rolled_back|stopped|rejected|blocked) echo "Rolled back by the gate (${status}). Done."; exit 0 ;;
-            esac
-            if [ "$applied" -ge 100 ]; then echo "Fully rolled out: ${NEW} 100 percent. Done."; exit 0; fi
+            if [ "$action" = "roll_back" ]; then echo "Rolled back by the gate. ${PREV} serves 100 percent. Done."; exit 0; fi
+            if [ "$action" = "serve" ] && [ "$applied" -ge 100 ]; then echo "Fully rolled out: ${NEW} 100 percent. Done."; exit 0; fi
           done
+          echo "::warning::no widen to 100 percent within ${minutes} min"
           back_to_previous "no widen to 100 percent within ${minutes} min"
           exit 0
