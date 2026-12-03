@@ -18,7 +18,7 @@ changes before they ship. Each risky change is one branch; see [SCENARIOS.md](SC
 npm ci
 npm test
 npm run build      # writes dist/
-npm start          # http://127.0.0.1:3000
+npm start          # http://127.0.0.1:3000 (another port: npm start -- 4000)
 ```
 
 Node 20 or newer.
