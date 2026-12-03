@@ -23,8 +23,8 @@ test('checkout places an order', async () => {
   const res = await call('POST', '/api/checkout', { lines: [{ id: 'ginger', qty: 2 }], card: 'visa' });
   assert.equal(res.status, 200);
   const body = res.json();
-  assert.equal(body.status, 'placed');
-  assert.equal(body.totalPaise, 7000);
+  assert.equal(body.status, 'paid');
+  assert.equal(body.totalPaise, 7140); // 7000 + 2% visa fee
 });
 
 test('checkout refuses a broken cart', async () => {

@@ -1,15 +1,28 @@
 'use strict';
 
+const { charge } = require('chai-pay-sdk');
 const { priceCart } = require('./cart');
+const { loadFees, cardFeePaise } = require('./fees');
 
-// main has no online payments: an order is priced and paid at the counter.
+const CARDS = new Set(['visa', 'mastercard', 'rupay', 'amex']);
+
+// Card payments: price the cart, add the card fee from config/fees.json, charge the card through
+// chai-pay-sdk (a fake SDK: it records a pretend charge, nothing is really charged).
 function checkout(body) {
   const priced = priceCart(body && body.lines);
+  const card = (body && body.card) || 'visa';
+  if (!CARDS.has(card)) throw new Error(`unsupported card: ${card}`);
+  const feePaise = cardFeePaise(loadFees(), card, priced.totalPaise);
+  const totalPaise = priced.totalPaise + feePaise;
+  const paid = charge({ amountPaise: totalPaise, currency: 'INR', card, reference: `order-${Date.now()}` });
   return {
-    status: 'placed',
-    payment: 'pay at the counter',
+    status: 'paid',
+    payment: `paid by ${card} (test charge ${paid.id})`,
     lines: priced.lines,
-    totalPaise: priced.totalPaise,
+    subtotalPaise: priced.totalPaise,
+    cardFeePaise: feePaise,
+    totalPaise,
+    chargeId: paid.id,
   };
 }
 
