@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chai Shop</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <h1>Chai Shop</h1>
+    <p class="tag">A fictional tea stall for a release-gate demo. Nothing is really sold.</p>
+  </header>
+  <main>
+    <section>
+      <h2>Menu</h2>
+      <ul id="menu"></ul>
+    </section>
+    <section>
+      <h2>Your order</h2>
+      <ul id="cart"><li class="empty">Nothing yet.</li></ul>
+      <p id="total">Total: Rs 0.00</p>
+      <button id="checkout" type="button" disabled>Place order</button>
+      <p id="result" role="status"></p>
+    </section>
+  </main>
+  <script src="app.js"></script>
+</body>
+</html>

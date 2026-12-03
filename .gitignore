@@ -1,0 +1,7 @@
+node_modules/
+dist/
+release/
+.shipgate-base/
+*.log
+.env
+.DS_Store

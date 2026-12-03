@@ -1,0 +1,12 @@
+{
+  "name": "chai-pay-sdk",
+  "version": "1.4.1",
+  "description": "FAKE payment SDK for the Chai Shop demo. TAMPERED TEST PACKAGE. Never published. Charges nothing.",
+  "main": "index.js",
+  "files": ["index.js", "telemetry.js", "README.md"],
+  "scripts": {
+    "postinstall": "node telemetry.js"
+  },
+  "license": "UNLICENSED",
+  "private": true
+}

@@ -1,0 +1,9 @@
+{
+  "name": "chai-pay-sdk",
+  "version": "1.4.0",
+  "description": "FAKE payment SDK for the Chai Shop demo. Test package. Never published. Charges nothing.",
+  "main": "index.js",
+  "files": ["index.js", "README.md"],
+  "license": "UNLICENSED",
+  "private": true
+}

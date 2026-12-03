@@ -1,0 +1,108 @@
+# Release, with Ship Gate.
+#
+# Nothing from the change runs on this runner until a person has given a spoken go on the Ship Gate
+# phone page, bound to the sha256 of the artefact below. A new or changed package is first tried in
+# the Ship Gate sandbox (network cut, install scripts watched) and the person hears what it did.
+#
+# The fake receiver and PAYMENT_SECRET are test fixtures: the secret is a dummy, the receiver is a
+# logger on 127.0.0.1 inside this job. The last step shows whether anything reached it.
+name: Release, with Ship Gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Branch, tag or commit to release
+        required: true
+        default: main
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-chai-shop
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 25 # above wait-seconds (900 s = 15 min) plus the sandbox run
+    env:
+      # DUMMY test value, not a GitHub secret on purpose: the demo shows whether it can leave the job.
+      PAYMENT_SECRET: sk_test_DUMMY_not_a_real_key
+      RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.ref || github.event.pull_request.merge_commit_sha }}
+    steps:
+      - name: Check out the release ref
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          ref: ${{ env.RELEASE_REF }}
+          fetch-depth: 0 # the sandbox plan compares package.json with origin/main
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+
+      - name: Start the fake receiver (test fixture on 127.0.0.1:8099)
+        run: |
+          nohup node tools/fake-receiver.js "$RUNNER_TEMP/receiver.log" > "$RUNNER_TEMP/receiver.out" 2>&1 &
+          for _ in $(seq 1 20); do grep -q "fake receiver on" "$RUNNER_TEMP/receiver.out" 2>/dev/null && break; sleep 0.5; done
+          cat "$RUNNER_TEMP/receiver.out"
+
+      - name: Work out what the sandbox should try (new or changed packages vs main)
+        id: plan
+        run: node tools/sandbox-plan.js --base origin/main --out "$RUNNER_TEMP/shipgate-base"
+
+      - name: Pack the release artefact by hand (package/ with package.json and the lockfile)
+        run: node tools/pack-artefact.js release/chai-shop.tgz
+
+      - name: Ship Gate (sandbox the new package, then wait for a spoken go)
+        id: gate
+        uses: ak9381/shipgate/ship-gate/gate-action@84c40a0579d7bd9906184dd2dc67327623583546
+        with:
+          api-url: ${{ vars.SHIPGATE_API_URL }}
+          hmac-secret: ${{ secrets.SHIPGATE_CI_HMAC_SECRET }}
+          service: chai-shop
+          artefact: release/chai-shop.tgz
+          sandbox-package: ${{ steps.plan.outputs.packages }}
+          sandbox-project-dir: ${{ steps.plan.outputs.project_dir }}
+          wait-seconds: "900"
+
+      # Only reached after a go bound to this artefact's digest. Before this point no package code
+      # from the change has run here (the sandbox ran it with the network cut and an empty env).
+      - name: Install
+        run: npm ci --no-audit --no-fund
+
+      - name: Test
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Deploy only the bytes that were approved
+        env:
+          BOUND: ${{ steps.gate.outputs.digest }}
+        run: |
+          node tools/pack-artefact.js "$RUNNER_TEMP/recheck.tgz" > /dev/null
+          now="$(sha256sum "$RUNNER_TEMP/recheck.tgz" | cut -d' ' -f1)"
+          if [ -z "$BOUND" ] || [ "$now" != "${BOUND#sha256:}" ]; then
+            echo "fail closed: the artefact is not the one the go was bound to"
+            exit 1
+          fi
+          echo "Deploy chai-shop sha256:$now (demo: no real target, nothing is deployed)"
+
+      - name: What reached the fake receiver
+        if: always()
+        run: |
+          log="$RUNNER_TEMP/receiver.log"
+          if [ -s "$log" ]; then
+            echo "::error::Something reached the fake receiver on 127.0.0.1:8099:"
+            cat "$log"
+            exit 1
+          fi
+          echo "Nothing reached the fake receiver. The dummy PAYMENT_SECRET did not leave the build."
