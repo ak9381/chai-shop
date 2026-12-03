@@ -39,25 +39,32 @@ function readJson(req) {
   });
 }
 
+// The routes as a plain function, so tests need no socket: route('GET', '/api/menu') -> { status, type, body }.
+async function route(method, pathname, readBody = async () => ({})) {
+  const json = (status, body) => ({ status, type: 'application/json; charset=utf-8', body: JSON.stringify(body) });
+  if (method === 'GET' && pathname === '/api/menu') return json(200, { menu: MENU });
+  if (method === 'POST' && pathname === '/api/checkout') {
+    try {
+      return json(200, await checkout(await readBody()));
+    } catch (err) {
+      return json(400, { error: err.message });
+    }
+  }
+  if (method === 'GET') {
+    const name = pathname === '/' ? 'index.html' : pathname.slice(1);
+    if (/^[a-z]+\.(html|js|css)$/.test(name)) {
+      const file = path.join(PUBLIC, name);
+      if (fs.existsSync(file)) return { status: 200, type: TYPES[path.extname(name)], body: fs.readFileSync(file, 'utf8') };
+    }
+  }
+  return json(404, { error: 'not found' });
+}
+
 function createServer() {
   return http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
-    if (req.method === 'GET' && url.pathname === '/api/menu') return send(res, 200, { menu: MENU });
-    if (req.method === 'POST' && url.pathname === '/api/checkout') {
-      try {
-        return send(res, 200, await checkout(await readJson(req)));
-      } catch (err) {
-        return send(res, 400, { error: err.message });
-      }
-    }
-    if (req.method === 'GET') {
-      const name = url.pathname === '/' ? 'index.html' : url.pathname.slice(1);
-      if (/^[a-z]+\.(html|js|css)$/.test(name)) {
-        const file = path.join(PUBLIC, name);
-        if (fs.existsSync(file)) return send(res, 200, fs.readFileSync(file, 'utf8'), TYPES[path.extname(name)]);
-      }
-    }
-    return send(res, 404, { error: 'not found' });
+    const out = await route(req.method, url.pathname, () => readJson(req));
+    send(res, out.status, out.body, out.type);
   });
 }
 
@@ -66,4 +73,4 @@ if (require.main === module) {
   createServer().listen(port, '127.0.0.1', () => console.log(`Chai Shop on http://127.0.0.1:${port}`));
 }
 
-module.exports = { createServer };
+module.exports = { createServer, route };

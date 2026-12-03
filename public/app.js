@@ -6,7 +6,7 @@ const rupees = (paise) => `Rs ${(paise / 100).toFixed(2)}`;
 
 function render() {
   const list = document.getElementById('cart');
-  list.innerHTML = '';
+  list.replaceChildren();
   let total = 0;
   for (const [id, qty] of cart) {
     const item = menu.find((m) => m.id === id);
@@ -15,7 +15,12 @@ function render() {
     li.textContent = `${qty} x ${item.name} - ${rupees(item.pricePaise * qty)}`;
     list.appendChild(li);
   }
-  if (!cart.size) list.innerHTML = '<li class="empty">Nothing yet.</li>';
+  if (!cart.size) {
+    const li = document.createElement('li');
+    li.className = 'empty';
+    li.textContent = 'Nothing yet.';
+    list.appendChild(li);
+  }
   document.getElementById('total').textContent = `Total: ${rupees(total)}`;
   document.getElementById('checkout').disabled = !cart.size;
 }
