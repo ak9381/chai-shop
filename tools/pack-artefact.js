@@ -14,7 +14,7 @@ const crypto = require('node:crypto');
 
 const ROOT = path.join(__dirname, '..');
 const OUT = path.resolve(process.argv[2] || path.join(ROOT, 'release', 'chai-shop.tgz'));
-const INCLUDE = ['package.json', 'package-lock.json', 'Dockerfile', 'src', 'public', 'config', 'scripts'];
+const INCLUDE = ['package.json', 'package-lock.json', 'Dockerfile', 'src', 'public', 'config', 'scripts', '.github/workflows'];
 const MAX_BYTES = 5 * 1024 * 1024; // Ship Gate's cap for a tarball artefact; above it, bind by digest.
 
 function walk(rel, out) {
