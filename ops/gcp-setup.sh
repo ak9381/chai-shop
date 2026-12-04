@@ -44,7 +44,7 @@ gcloud config set project "$PROJECT" >/dev/null
 PROJECT_NUMBER="$(gcloud projects describe "$PROJECT" --format='value(projectNumber)')"
 
 say "1. APIs"
-gcloud services enable run.googleapis.com artifactregistry.googleapis.com iam.googleapis.com \
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com artifactregistry.googleapis.com iam.googleapis.com \
   iamcredentials.googleapis.com sts.googleapis.com
 
 say "2. Artifact Registry repository ${AR_REPO}"
@@ -78,11 +78,16 @@ else
   node tools/pack-artefact.js "$work/main.tgz"
   hex="$(sha256sum "$work/main.tgz" | cut -d' ' -f1)"
   mkdir -p "$work/ctx" && tar -xzf "$work/main.tgz" -C "$work/ctx" && mkdir -p "$work/ctx/package/vendor"
-  gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
-  docker build --build-arg "SHIPGATE_DIGEST=ungated first deploy of main, artefact sha256:${hex}" \
-    -t "${IMAGE}:main-first" "$work/ctx/package"
-  docker push "${IMAGE}:main-first"
-  ref="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}:main-first")"
+  # Build and push with Cloud Build, inside Google's network. A docker push from Cloud Shell to
+  # Artifact Registry was refused ("connection refused") on 4 Dec 2026; Cloud Build avoids that path.
+  cat > "$work/cloudbuild.yaml" <<YAML
+steps:
+- name: gcr.io/cloud-builders/docker
+  args: ["build", "--build-arg", "SHIPGATE_DIGEST=ungated first deploy of main, artefact sha256:${hex}", "-t", "${IMAGE}:main-first", "."]
+images: ["${IMAGE}:main-first"]
+YAML
+  gcloud builds submit "$work/ctx/package" --config "$work/cloudbuild.yaml" --quiet
+  ref="${IMAGE}@$(gcloud artifacts docker images describe "${IMAGE}:main-first" --format='value(image_summary.digest)')"
   # --allow-unauthenticated: the shop is a public page. If an org policy blocks allUsers this step
   # fails; the shop then needs that policy exception, or stays private.
   gcloud run deploy "$SERVICE" --region "$REGION" --image "$ref" \
