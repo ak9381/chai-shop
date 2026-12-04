@@ -1,15 +1,18 @@
 'use strict';
 
 const { charge } = require('chai-pay-sdk');
-const moment = require('moment');
 const { priceCart } = require('./cart');
 const { loadFees, cardFeePaise } = require('./fees');
 
 const CARDS = new Set(['visa', 'mastercard', 'rupay', 'amex']);
 
 // The receipt line printed under the order: shop time (IST), e.g. "4 Dec 2026, 6:42 pm".
+const RECEIPT_TIME = new Intl.DateTimeFormat('en-IN', {
+  timeZone: 'Asia/Kolkata', day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true,
+});
 function receiptTime(now = new Date()) {
-  return moment(now).utcOffset(330).format('D MMM YYYY, h:mm a');
+  const p = Object.fromEntries(RECEIPT_TIME.formatToParts(now).map((part) => [part.type, part.value]));
+  return `${p.day} ${p.month} ${p.year}, ${p.hour}:${p.minute} ${p.dayPeriod.toLowerCase()}`;
 }
 
 // Card payments: price the cart, add the card fee from config/fees.json, charge the card through

@@ -25,3 +25,11 @@ test('checkout refuses an unknown card', () => {
 test('the receipt prints shop time (IST)', () => {
   assert.equal(receiptTime(new Date('2026-12-04T13:12:00Z')), '4 Dec 2026, 6:42 pm');
 });
+
+test('every card fee in config/fees.json is a number', () => {
+  const { loadFees } = require('../src/fees');
+  for (const row of loadFees().fees) {
+    assert.equal(typeof row.percent, 'number', `${row.name}.percent`);
+    assert.equal(typeof row.fixed_paise, 'number', `${row.name}.fixed_paise`);
+  }
+});
