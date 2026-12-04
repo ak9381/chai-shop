@@ -297,7 +297,9 @@ jobs:
       # On by default; set the variable SHIPGATE_FLEET_REPORT to 0 to turn it off. A failed report
       # does not undo the canary: the gate then has no fleet, and the follow job still decides.
       - name: Report the fleet to Ship Gate (signed)
-        if: vars.SHIPGATE_FLEET_REPORT != '0'
+        # An unset variable is null, and null != '0' is false in Actions expressions (both coerce to 0),
+        # so the plain test skipped this step on every run. Unset means on; only the value 0 turns it off.
+        if: vars.SHIPGATE_FLEET_REPORT != '0' || !vars.SHIPGATE_FLEET_REPORT
         continue-on-error: true
         env:
           SG_URL: ${{ vars.SHIPGATE_API_URL }}
@@ -353,7 +355,8 @@ jobs:
       id-token: write
     env:
       SG_URL: ${{ vars.SHIPGATE_API_URL }}
-      FLEET_REPORT: ${{ vars.SHIPGATE_FLEET_REPORT != '0' && '1' || '0' }}
+      # Unset means on (see the deploy job's fleet report step: null != '0' alone is false).
+      FLEET_REPORT: ${{ (vars.SHIPGATE_FLEET_REPORT != '0' || !vars.SHIPGATE_FLEET_REPORT) && '1' || '0' }}
       GATE: ${{ needs.release.outputs.gate-id }}
       BOUND: ${{ needs.release.outputs.digest }}
       NEW: ${{ needs.deploy.outputs.new-revision }}
@@ -361,7 +364,7 @@ jobs:
       SERVED: ${{ needs.deploy.outputs.served }}
       PREV: ${{ needs.deploy.outputs.previous-revision }}
       FOLLOW_MINUTES: ${{ inputs.follow-minutes }}
-      HEALTH_PROBE: ${{ vars.SHIPGATE_HEALTH_PROBE != '0' && '1' || '0' }}
+      HEALTH_PROBE: ${{ (vars.SHIPGATE_HEALTH_PROBE != '0' || !vars.SHIPGATE_HEALTH_PROBE) && '1' || '0' }}
     steps:
       - name: Google auth (Workload Identity Federation, no keys)
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
