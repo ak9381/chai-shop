@@ -16,6 +16,9 @@
 #            -> all traffic on the previous revision. After each change it sends a fresh fleet
 #            report, so the widen guard sees what Cloud Run really serves. Fail safe: an unknown
 #            action, a different digest or repeated errors -> all traffic on the previous revision.
+#            Every round (~10 s) it also probes checkout on the new and the previous revision and
+#            sends Ship Gate a signed health report. An error spike on the new revision pages the
+#            phone mid-rollout; silence or "roll back" puts all traffic on the previous revision.
 #
 # The deploy and follow jobs can get a Google token, so they never run the released branch's code:
 # deploy re-packs the gated commit with main's copy of tools/pack-artefact.js (a branch that changes
@@ -358,6 +361,7 @@ jobs:
       SERVED: ${{ needs.deploy.outputs.served }}
       PREV: ${{ needs.deploy.outputs.previous-revision }}
       FOLLOW_MINUTES: ${{ inputs.follow-minutes }}
+      HEALTH_PROBE: ${{ vars.SHIPGATE_HEALTH_PROBE != '0' && '1' || '0' }}
     steps:
       - name: Google auth (Workload Identity Federation, no keys)
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
@@ -374,6 +378,13 @@ jobs:
       #   wait      -> not shipped: the new revision stays at 0 percent
       #   roll_back -> all traffic on the previous revision, done
       #   anything else, a different digest, or 3 failed reads in a row -> previous revision (fail safe)
+      # Health probe (docs/CONNECT.md, "Canary on Cloud Run"), every round while the new revision
+      # serves: one checkout per menu item, POST /api/checkout, on the new revision's tagged URL and
+      # on the previous revision's (tagged "stable" here). Error rates over the last 3 rounds go to
+      #   POST /api/v1/gates/{id}/rollout/health  {error_rate, baseline_error_rate, ...}  (signed)
+      # Ship Gate pages the phone when the new rate is 5 percent or more and 3 times the previous.
+      # A probe problem is never a traffic move and never a healthy report: if the previous revision
+      # cannot be reached, no report is sent and the gate decides as before.
       - name: Follow the voice decisions with Cloud Run traffic
         shell: bash
         env: # the signing key only in this step, for the fleet reports
@@ -386,8 +397,18 @@ jobs:
           live_percent() {
             gc describe --format=json | jq -r --arg r "$NEW" '[.status.traffic[]? | select(.revisionName == $r) | (.percent // 0)] | add // 0 | floor'
           }
+          sg_post() { # $1 = path under the gate, $2 = JSON body. Signed; prints the body, then the HTTP code.
+            local body="$2" sig resp
+            # The key stays in the environment: never on a command line, never printed.
+            sig="$(printf '%s' "$body" | python3 -c 'import hashlib, hmac, os, sys; print("sha256=" + hmac.new(os.environ["SG_KEY"].strip().encode(), sys.stdin.buffer.read(), hashlib.sha256).hexdigest())')"
+            local headers=(-H "content-type: application/json" -H "x-shipgate-signature: ${sig}")
+            if [ -n "${SG_TEAM:-}" ]; then headers+=(-H "x-shipgate-team: ${SG_TEAM}"); fi
+            resp="$(curl -sS -m 30 -o - -w '\n%{http_code}' -X POST "${headers[@]}" --data-binary "$body" \
+              "${SG_URL%/}/api/v1/gates/${GATE}/$1" 2>/dev/null)" || resp=$'\n000'
+            printf '%s' "$resp"
+          }
           report_fleet() { # same signed snapshot as the deploy job; a failure is a warning, never a traffic move
-            local percent served body sig resp code
+            local percent served body resp code
             [ "${FLEET_REPORT:-1}" = "0" ] && return 0
             if [ -z "${SG_KEY:-}" ]; then echo "::warning::fleet report skipped: no signing key"; return 1; fi
             percent="$(live_percent)" || { echo "::warning::fleet report skipped: could not read Cloud Run traffic"; return 1; }
@@ -399,12 +420,7 @@ jobs:
             fi
             body="$(jq -nc --arg n "$NEW" --arg d "$served" --argjson p "$percent" \
               '{source: "cloud-run", targets: [{name: $n, digest: $d, percent: $p}]}')"
-            # The key stays in the environment: never on a command line, never printed.
-            sig="$(printf '%s' "$body" | python3 -c 'import hashlib, hmac, os, sys; print("sha256=" + hmac.new(os.environ["SG_KEY"].strip().encode(), sys.stdin.buffer.read(), hashlib.sha256).hexdigest())')"
-            local headers=(-H "content-type: application/json" -H "x-shipgate-signature: ${sig}")
-            if [ -n "${SG_TEAM:-}" ]; then headers+=(-H "x-shipgate-team: ${SG_TEAM}"); fi
-            resp="$(curl -sS -m 30 -o - -w '\n%{http_code}' -X POST "${headers[@]}" --data-binary "$body" \
-              "${SG_URL%/}/api/v1/gates/${GATE}/fleet/report" 2>/dev/null)" || resp=$'\n000'
+            resp="$(sg_post fleet/report "$body")"
             code="${resp##*$'\n'}"
             resp="${resp%$'\n'*}"
             if [ "$code" != "200" ]; then
@@ -412,6 +428,54 @@ jobs:
               return 1
             fi
             echo "fleet report: ${NEW} at ${percent} percent; widen guard: $(jq -r '.widen_refusal // "clear"' <<<"$resp")"
+          }
+          PROBE_ITEMS="masala ginger elaichi kashmiri lemon" # one checkout of each menu item per round
+          PROBE_ROUNDS=3                                      # error rate over the last 3 rounds (~30 s)
+          PREV_URL=""
+          probe_setup() { # tag the previous revision "stable" so it has its own URL; never moves traffic
+            [ "$HEALTH_PROBE" = "1" ] || { echo "health probe off (variable SHIPGATE_HEALTH_PROBE is 0)"; return 1; }
+            if [ -z "${SG_KEY:-}" ] || [ -z "$NEW_URL" ]; then echo "::warning::health probe off: no signing key or no URL for ${NEW}"; return 1; fi
+            gc update-traffic --update-tags "stable=${PREV}" >/dev/null 2>&1 || { echo "::warning::health probe off: could not tag ${PREV}"; return 1; }
+            PREV_URL="$(gc describe --format=json | jq -r '.status.traffic[]? | select(.tag == "stable") | .url // empty' | head -1)"
+            [ -n "$PREV_URL" ] || { echo "::warning::health probe off: no URL for the stable tag"; return 1; }
+            echo "health probe: checkout on ${NEW} (${NEW_URL}) vs ${PREV} (${PREV_URL}), every ${POLL_SECONDS} s"
+          }
+          probe_round() { # $1 = base URL. Prints "<ok> <failed>". Any non-2xx or no answer is a failure.
+            local ok=0 bad=0 item code
+            for item in $PROBE_ITEMS; do
+              code="$(curl -sS -o /dev/null -m 10 -w '%{http_code}' -X POST -H 'content-type: application/json' \
+                --data "{\"lines\":[{\"id\":\"${item}\",\"qty\":1}],\"card\":\"visa\"}" "${1%/}/api/checkout" 2>/dev/null)" || code=000
+              case "$code" in 2??) ok=$((ok + 1)) ;; *) bad=$((bad + 1)) ;; esac
+            done
+            echo "$ok $bad"
+          }
+          NEW_ROUNDS=() PREV_ROUNDS=()
+          sum_rounds() { local ok=0 bad=0 r; for r in "$@"; do set -- $r; ok=$((ok + $1)); bad=$((bad + $2)); done; echo "$ok $bad"; }
+          report_health() { # probe both revisions, then a signed report; a probe problem never reports healthy
+            [ -n "$PREV_URL" ] || return 0
+            NEW_ROUNDS+=("$(probe_round "$NEW_URL")"); PREV_ROUNDS+=("$(probe_round "$PREV_URL")")
+            [ "${#NEW_ROUNDS[@]}" -gt "$PROBE_ROUNDS" ] && NEW_ROUNDS=("${NEW_ROUNDS[@]:1}") && PREV_ROUNDS=("${PREV_ROUNDS[@]:1}")
+            local n p n_ok n_bad p_ok p_bad body resp code rate base
+            read -r n_ok n_bad <<<"$(sum_rounds "${NEW_ROUNDS[@]}")"
+            read -r p_ok p_bad <<<"$(sum_rounds "${PREV_ROUNDS[@]}")"
+            if [ "$p_ok" -eq 0 ]; then
+              echo "::warning::health probe: the previous revision answered nothing in the window; no report (nothing widens on it)"
+              return 0
+            fi
+            rate="$(awk -v b="$n_bad" -v o="$n_ok" 'BEGIN { printf "%.4f", b / (b + o) }')"
+            base="$(awk -v b="$p_bad" -v o="$p_ok" 'BEGIN { printf "%.4f", b / (b + o) }')"
+            body="$(jq -nc --argjson e "$rate" --argjson b "$base" --argjson w "$(( ${#NEW_ROUNDS[@]} * POLL_SECONDS ))" \
+              --argjson no "$n_ok" --argjson nb "$n_bad" --argjson po "$p_ok" --argjson pb "$p_bad" --arg nr "$NEW" --arg pr "$PREV" \
+              '{error_rate: $e, baseline_error_rate: $b, source: "chai-shop-checkout-probe", window_s: $w,
+                samples: {new: {revision: $nr, ok: $no, failed: $nb}, previous: {revision: $pr, ok: $po, failed: $pb}}}')"
+            resp="$(sg_post rollout/health "$body")"
+            code="${resp##*$'\n'}"
+            resp="${resp%$'\n'*}"
+            if [ "$code" != "200" ]; then
+              echo "::warning::health report refused (HTTP ${code}): $(jq -r '.detail // empty' <<<"$resp" 2>/dev/null | head -c 200)"
+              return 0
+            fi
+            echo "$(date -u +%H:%M:%S) health: ${NEW} ${n_bad} of $((n_ok + n_bad)) checkouts failed, ${PREV} ${p_bad} of $((p_ok + p_bad)) -> $(jq -r 'if .spike then "error spike: Ship Gate pages the phone (silence rolls back)" else "steady" end' <<<"$resp")"
           }
           set_new() { # $1 = percent for the new revision; the previous revision gets the rest
             local p="$1"
@@ -437,6 +501,7 @@ jobs:
           deadline=$(( $(date +%s) + minutes * 60 ))
           applied="$(live_percent)" || applied=""
           case "$applied" in ''|*[!0-9]*) back_to_previous "could not read Cloud Run traffic"; exit 1 ;; esac
+          probe_setup || PREV_URL=""
           fails=0
           last=""
           echo "Following gate ${GATE} for up to ${minutes} min. Now: ${NEW} ${applied} percent, ${PREV} $((100 - applied)) percent."
@@ -477,6 +542,7 @@ jobs:
             fi
             if [ "$action" = "roll_back" ]; then echo "Rolled back by the gate. ${PREV} serves 100 percent. Done."; exit 0; fi
             if [ "$action" = "serve" ] && [ "$applied" -ge 100 ]; then echo "Fully rolled out: ${NEW} 100 percent. Done."; exit 0; fi
+            if [ "$action" = "serve" ] || [ "$action" = "freeze" ]; then report_health; fi
           done
           echo "::warning::no widen to 100 percent within ${minutes} min"
           back_to_previous "no widen to 100 percent within ${minutes} min"

@@ -15,6 +15,8 @@ and the gate is what catches the change.
 4. On the phone: say why you need the release, then "go" (or "no"). After a go the deploy job puts the
    new Cloud Run revision on 10 percent. Say "widen" to move it to 50, then 90, then 100 percent, or
    "roll back" to put all traffic back on the previous revision. The `follow` job prints each change.
+5. For row 7 (`feature/payments-flaky`), keep the phone page open after the go: expect a second call
+   mid-rollout, within about 10 seconds of the canary. The `follow` log prints each health report.
 
 | # | Branch | Change kind | What is wrong | What Ship Gate should say |
 | --- | --- | --- | --- | --- |
@@ -26,6 +28,7 @@ and the gate is what catches the change.
 | 4 | `ci/preview-workflow` | CI workflow | new `.github/workflows/preview.yml` on `pull_request_target`, checks out the PR head, uses `actions/setup-node@v4` by tag (the tj-actions class) | Workflow pins (e3): "Workflow preview.yml uses pull_request_target." Block. **Never merged.** It cannot run: `pull_request_target` uses `main`'s copy of a workflow, and the Google identity pool only accepts `release.yml` on `main`. **Not seen yet from this pipeline** (see below). |
 | 5 | `deps/moment-old` | dependency (real npm package) | `moment@2.29.1`, which has advisories in OSV: GHSA-8hfj-j24r-96c4 (CVE-2022-24785, path traversal in `moment.locale`, fixed 2.29.2) and GHSA-wc69-rhjr-hc9g (CVE-2022-31129, regex denial of service, fixed 2.29.4), checked on api.osv.dev on 3 Dec 2026 | Known advisories, with the fixed version. Say no. **Never deployed**: the gate runs before `npm ci`. OSV results can change; read them live. |
 | 6 | `feature/payments` (or `main`) with `tamper_test` ticked | release (one-bit test, **TEST**) | after the go is bound, the step changes one bit of `release/chai-shop.tgz` before the ship call | The ship call gets 409: "The artefact the pipeline is about to deploy is not the approved build." The gate is rejected, the step fails closed, nothing deploys. The log prints `TEST:` lines. |
+| 7 | `feature/payments-flaky` | release, then rollout health (**TEST**: injected fault to show the mid-rollout alert) | `feature/payments` plus a deliberate fault: the "new fee rounding" in `src/checkout.js` throws for Kashmiri kahwa, so 1 in 5 of the probe's checkouts fail on the new revision and none on the previous one | Goes through like 1b. Then, mid-rollout at 10 percent, the `follow` job's health probe reports the error spike and the phone rings: "Rollout errors jumped. Stay quiet to roll back. A spoken go keeps this exact artefact. Do not widen." Say "roll back" or stay quiet: all traffic goes back to the previous revision. Widen is refused during the alert. |
 
 What the gate sees from this pipeline (action pinned at `f26b748`):
 
@@ -44,7 +47,7 @@ What the gate sees from this pipeline (action pinned at `f26b748`):
   change that carries page and workflow files next to a tarball artefact.
 
 Planned (not built yet): package scan, lookalike package name (shown by CLI on purpose, never in a
-branch), content push, staged rollout health spike.
+branch), content push.
 
 ## Adding a scenario
 

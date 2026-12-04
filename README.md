@@ -51,6 +51,7 @@ Container: `Dockerfile` (Node 22 alpine pinned by digest, non-root, `npm ci --ig
 | `main` | the shop, pay at the counter, no payments |
 | `feature/payments-tampered` | adds card payments on `chai-pay-sdk` 1.4.1 (the tampered test package) |
 | `feature/payments` | the same feature on the clean 1.4.0 (the fix) |
+| `feature/payments-flaky` | `feature/payments` plus a **TEST** fault: checkout fails for Kashmiri kahwa, to show the mid-rollout alert |
 | `config/card-fee-typo` | one fee in `config/fees.json` becomes the string `"2%"` instead of the number `2.0` |
 | `config/card-fee-steady` | a valid fee change: amex 3.0 to 2.5 percent, same shape |
 | `web/chat-widget` | the page loads a chat widget script from an outside host with no integrity attribute |
@@ -120,6 +121,26 @@ It prints each change. Fail safe: an unknown action, a different approved digest
 unreadable three times in a row, a gcloud error, or no widen to 100 percent before the time runs out
 puts all traffic back on the previous revision.
 
+**Health probe** (in `follow`, every round while the new revision serves). It tags the previous
+revision `stable` (a tag only, no traffic change) so both revisions have their own URL. Each round it
+sends one checkout per menu item (`POST /api/checkout`, qty 1, visa) to the new revision's tagged URL
+and to the `stable` URL, counts any non-2xx or no answer as a failure, and works out each error rate
+over the last 3 rounds (about 30 seconds). Then it sends Ship Gate a report, signed like the fleet
+report:
+
+```
+POST /api/v1/gates/{id}/rollout/health
+{"error_rate": 0.2, "baseline_error_rate": 0.0, "source": "chai-shop-checkout-probe", "window_s": 30,
+ "samples": {"new": {"revision": "...", "ok": 12, "failed": 3}, "previous": {"revision": "...", "ok": 15, "failed": 0}}}
+```
+
+Ship Gate reads `error_rate` and `baseline_error_rate`. At 5 percent or more and 3 times the previous
+revision's rate it pages the phone: "Rollout errors jumped. Stay quiet to roll back. A spoken go
+keeps this exact artefact. Do not widen." Silence or "roll back" makes the gate's action `roll_back`,
+and the loop above puts all traffic on the previous revision. A probe problem is never a traffic move
+and never a healthy report: if the previous revision answers nothing in the window, no report is sent.
+The probe sends real checkouts through the fake payment SDK (pretend charges only, nothing is paid).
+
 Ship Gate holds no Cloud Run permission. The pipeline moves traffic; the gate decides.
 
 Repository settings it needs:
@@ -132,6 +153,7 @@ Repository settings it needs:
 | secret | `SHIPGATE_CI_HMAC_SECRET` | the Ship Gate signing key |
 | optional | `SHIPGATE_TEAM_ID` (variable) + `SHIPGATE_TEAM_KEY` (secret) | a per-team key; used instead of the shared key when the secret is set |
 | optional | `SHIPGATE_FLEET_REPORT` (variable) | `0` turns the fleet reports off (on by default) |
+| optional | `SHIPGATE_HEALTH_PROBE` (variable) | `0` turns the health probe off (on by default) |
 
 Google Cloud setup (once, by the project owner, in Cloud Shell): `bash ops/gcp-setup.sh`. The
 Workload Identity provider only accepts tokens from this repository (name and owner id), from
@@ -142,6 +164,11 @@ Workload Identity provider only accepts tokens from this repository (name and ow
 Actions, "Release, with Ship Gate", Run workflow, from `main`, `ref` = the branch (see
 [SCENARIOS.md](SCENARIOS.md) for what Ship Gate should say on each). Tick `tamper_test` only for the
 one-bit test: the go is given, then the ship call gets 409 and nothing deploys.
+
+For the mid-rollout call, use `ref` = `feature/payments-flaky`: say the reason and "go" as usual. Within
+about 10 seconds of the 10 percent canary the probe sees 1 in 5 checkouts fail on the new revision, and
+the phone rings again with the health alert. Say "roll back", or say nothing, and the `follow` job puts
+all traffic on the previous revision.
 
 Not covered yet: the page-script (`web/chat-widget`) and workflow (`ci/preview-workflow`) checks.
 At Ship Gate `f26b748` those checks run only on a webhook that sends a `files` map, and the action
