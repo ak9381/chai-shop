@@ -1,0 +1,2 @@
+# Who may approve a release by voice. Ship Gate reads this file from main, not from the release.
+* @ak9381

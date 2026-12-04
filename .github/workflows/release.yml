@@ -112,7 +112,7 @@ jobs:
       - name: Ship Gate (sandbox the new package, check the config, then wait for a spoken go)
         id: gate
         # Pinned to a tested commit of the Ship Gate action (config files, tamper test, fleet contract).
-        uses: ak9381/shipgate/ship-gate/gate-action@dcf529b1de9121500680d9abc04c2bc2d0bbf0ae
+        uses: ak9381/shipgate/ship-gate/gate-action@c4d22e2cbf2b5e459d5ce32d7c233e43d1b52853
         with:
           api-url: ${{ vars.SHIPGATE_API_URL }}
           # Team key (B20) when set, else the shared key. Neither is ever printed.
